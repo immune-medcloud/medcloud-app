@@ -57,7 +57,7 @@ spec:
           env:
             - name: DB_PASSWORD
               valueFrom:
-                secretKeyRef: { name: medcloud-db, key: DB_PASSWORD }
+                secretKeyRef: { name: medcloud-db-secret, key: DB_PASSWORD }   # lo crea el pipeline (ADR-004)
           resources:
             requests: { cpu: 100m, memory: 192Mi }
             limits:   { cpu: 500m, memory: 512Mi }

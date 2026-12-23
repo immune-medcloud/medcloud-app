@@ -80,3 +80,18 @@ def test_availability():
         sat = c.get(f"/api/doctors/{doc}/availability",
                     params={"day": next_weekday(5).isoformat()}).json()
         assert sat["work_day"] is False and sat["slots"] == []
+
+
+def test_legacy_schema_is_rejected(tmp_path, monkeypatch):
+    """La tabla provisional de medcloud-infra debe detener el arranque con un mensaje claro."""
+    import pytest
+    from sqlalchemy import create_engine, text
+
+    from app import main
+
+    legacy = create_engine(f"sqlite:///{tmp_path}/legacy.db")
+    with legacy.begin() as conn:
+        conn.execute(text("CREATE TABLE appointments (id INTEGER PRIMARY KEY, patient_name TEXT, specialty TEXT)"))
+    monkeypatch.setattr(main, "engine", legacy)
+    with pytest.raises(RuntimeError, match="reset-legacy"):
+        main.check_legacy_schema()

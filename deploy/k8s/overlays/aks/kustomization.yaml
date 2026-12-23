@@ -2,7 +2,7 @@
 # Lo aplica .github/workflows/deploy-aks.yml:
 #   - fija las imágenes con `kustomize edit set image` (ACR + SHA del commit)
 #   - reescribe config.env con los valores de las variables del repositorio
-#   - crea el Secret medcloud-db leyendo la contraseña de Key Vault
+#   - crea el Secret medcloud-db-secret con el secreto DB_PASSWORD de GitHub (ADR-004)
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: medcloud

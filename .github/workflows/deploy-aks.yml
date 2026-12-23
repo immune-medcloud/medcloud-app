@@ -2,10 +2,19 @@
 #
 # push a main ─► CI ─► build + escaneo ─► push a ACR ─► kubectl apply -k ─► smoke test
 #
-# Autenticación con Azure por OIDC (sin secretos en GitHub). La identidad
-# federada debe confiar en el subject:
-#     repo:immune-medcloud/medcloud-app:environment:azure-prod
-# Variables necesarias: ver la sección "CI/CD" del README.
+# Infraestructura: la crea medcloud-infra (OpenTofu). Este workflow descubre
+# por sí mismo el ACR y el servidor PostgreSQL dentro del resource group, así
+# que no hace falta copiar nombres con sufijos aleatorios a variables.
+#
+# Autenticación: OIDC con la app de Entra ID creada por bootstrap-azure.sh.
+# Su credencial federada confía en la rama main de este repo, por eso el job
+# no usa "environment" (cambiaría el sujeto del token y el login fallaría).
+#
+# Variables y secretos que ya carga bootstrap-azure.sh:
+#   vars.AZURE_CLIENT_ID, vars.AZURE_TENANT_ID, vars.AZURE_SUBSCRIPTION_ID,
+#   vars.AZURE_LOCATION, secrets.DB_PASSWORD
+# Overrides opcionales: AKS_RESOURCE_GROUP, AKS_CLUSTER_NAME, ACR_NAME,
+#   AZ_DB_HOST, DB_USER, DB_NAME, SCAN_FAIL_ON
 name: Deploy AKS (primario)
 
 on:
@@ -31,6 +40,8 @@ env:
   NAMESPACE: medcloud
   OVERLAY: deploy/k8s/overlays/aks
   SCAN_FAIL_ON: ${{ vars.SCAN_FAIL_ON || 'critical' }}
+  AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP || 'rg-medcloud-azure-primary' }}
+  AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME || 'aks-medcloud-primary' }}
 
 jobs:
   ci:
@@ -40,27 +51,21 @@ jobs:
     name: Build y despliegue en AKS
     needs: ci
     runs-on: ubuntu-latest
-    environment:
-      name: azure-prod
-      url: ${{ steps.smoke.outputs.url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Comprobar variables
+      - name: Comprobar variables y secretos
         env:
-          REQUIRED: AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID ACR_NAME AKS_RESOURCE_GROUP AKS_CLUSTER_NAME AZ_DB_HOST
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-          ACR_NAME: ${{ vars.ACR_NAME }}
-          AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
-          AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME }}
-          AZ_DB_HOST: ${{ vars.AZ_DB_HOST }}
+          HAS_DB_PASSWORD: ${{ secrets.DB_PASSWORD != '' }}
         run: |
           missing=0
-          for v in $REQUIRED; do
-            if [ -z "${!v}" ]; then echo "::error::Falta la variable $v"; missing=1; fi
+          for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID; do
+            if [ -z "${!v}" ]; then echo "::error::Falta la variable $v (la carga scripts/bootstrap-azure.sh de medcloud-infra)"; missing=1; fi
           done
+          if [ "$HAS_DB_PASSWORD" != "true" ]; then echo "::error::Falta el secreto DB_PASSWORD"; missing=1; fi
           exit $missing
 
       - name: Login en Azure (OIDC)
@@ -70,11 +75,26 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Login en ACR
-        id: acr
+      - name: Descubrir ACR y PostgreSQL
+        id: infra
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          AZ_DB_HOST: ${{ vars.AZ_DB_HOST }}
         run: |
-          az acr login --name "${{ vars.ACR_NAME }}"
-          echo "registry=$(az acr show --name '${{ vars.ACR_NAME }}' --query loginServer -o tsv)" >> "$GITHUB_OUTPUT"
+          acr="${ACR_NAME:-$(az acr list -g "$AKS_RESOURCE_GROUP" --query '[0].name' -o tsv)}"
+          db_host="${AZ_DB_HOST:-$(az postgres flexible-server list -g "$AKS_RESOURCE_GROUP" --query '[0].fullyQualifiedDomainName' -o tsv)}"
+          [ -n "$acr" ] || { echo "::error::No hay ningún ACR en $AKS_RESOURCE_GROUP. Aplica medcloud-infra (ADR-006) o define ACR_NAME."; exit 1; }
+          [ -n "$db_host" ] || { echo "::error::No hay ningún PostgreSQL Flexible Server en $AKS_RESOURCE_GROUP. Define AZ_DB_HOST."; exit 1; }
+          registry=$(az acr show --name "$acr" --query loginServer -o tsv)
+          echo "ACR: $acr ($registry) · PostgreSQL: $db_host"
+          {
+            echo "acr=$acr"
+            echo "registry=$registry"
+            echo "db_host=$db_host"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Login en ACR
+        run: az acr login --name "${{ steps.infra.outputs.acr }}"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -85,7 +105,7 @@ jobs:
           context: backend
           platforms: linux/amd64
           load: true
-          tags: ${{ steps.acr.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
+          tags: ${{ steps.infra.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=backend-amd64
           cache-to: type=gha,mode=max,scope=backend-amd64
 
@@ -95,14 +115,14 @@ jobs:
           context: frontend
           platforms: linux/amd64
           load: true
-          tags: ${{ steps.acr.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
+          tags: ${{ steps.infra.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=frontend-amd64
           cache-to: type=gha,mode=max,scope=frontend-amd64
 
       - name: Escanear medcloud-api (Grype)
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: ${{ steps.acr.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
+          image: ${{ steps.infra.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
           severity-cutoff: ${{ env.SCAN_FAIL_ON }}
           only-fixed: true
           output-format: table
@@ -110,63 +130,57 @@ jobs:
       - name: Escanear medcloud-web (Grype)
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: ${{ steps.acr.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
+          image: ${{ steps.infra.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
           severity-cutoff: ${{ env.SCAN_FAIL_ON }}
           only-fixed: true
           output-format: table
 
       - name: Publicar en ACR
         env:
-          REGISTRY: ${{ steps.acr.outputs.registry }}
+          REGISTRY: ${{ steps.infra.outputs.registry }}
         run: |
           docker push "$REGISTRY/medcloud-api:$IMAGE_TAG"
           docker push "$REGISTRY/medcloud-web:$IMAGE_TAG"
 
       # ---------- Despliegue ----------
-      - name: Instalar kubectl y kubelogin
-        run: sudo az aks install-cli --only-show-errors
-
+      # El AKS usa cuentas locales de Kubernetes (sin Entra ID en el clúster):
+      # no hace falta kubelogin.
       - name: Credenciales del clúster
         uses: azure/aks-set-context@883bdc8d8d1d0fd87e66cc4ba6f0b618f9eb5281 # v5.0.1
         with:
-          resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
-          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
-          use-kubelogin: "true"
+          resource-group: ${{ env.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ env.AKS_CLUSTER_NAME }}
+          use-kubelogin: "false"
 
-      - name: Namespace y secreto de la base de datos (desde Key Vault)
+      - name: Namespace y secreto de la base de datos
         env:
-          KEY_VAULT: ${{ vars.AZ_KEY_VAULT_NAME }}
-          SECRET_NAME: ${{ vars.AZ_DB_PASSWORD_SECRET || 'db-password' }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           kubectl apply -f deploy/k8s/base/namespace.yaml
-          if [ -n "$KEY_VAULT" ]; then
-            pw=$(az keyvault secret show --vault-name "$KEY_VAULT" --name "$SECRET_NAME" --query value -o tsv)
-            echo "::add-mask::$pw"
-            kubectl -n "$NAMESPACE" create secret generic medcloud-db \
-              --from-literal=DB_PASSWORD="$pw" --dry-run=client -o yaml | kubectl apply -f -
-            echo "Secreto medcloud-db sincronizado desde Key Vault $KEY_VAULT"
-          elif ! kubectl -n "$NAMESPACE" get secret medcloud-db >/dev/null 2>&1; then
-            echo "::error::No existe el Secret medcloud-db y AZ_KEY_VAULT_NAME no está definida"
-            exit 1
-          fi
+          # Secret nativo de Kubernetes inyectado por el pipeline (ADR-004)
+          kubectl -n "$NAMESPACE" create secret generic medcloud-db-secret \
+            --from-literal=DB_PASSWORD="$DB_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
 
       - name: Preparar overlay (imágenes y configuración)
         env:
-          REGISTRY: ${{ steps.acr.outputs.registry }}
+          REGISTRY: ${{ steps.infra.outputs.registry }}
+          DB_HOST: ${{ steps.infra.outputs.db_host }}
+          REGION: ${{ vars.AZURE_LOCATION || 'spaincentral' }}
+          DB_USER: ${{ vars.DB_USER || 'pgadmin' }}
+          DB_NAME: ${{ vars.DB_NAME || 'medcloud' }}
         run: |
           cd "$OVERLAY"
           sed -i "s|REGISTRY/|$REGISTRY/|; s|newTag: latest|newTag: $IMAGE_TAG|g" kustomization.yaml
-          cat > config.env <<EOF
-          CLOUD_PROVIDER=azure
-          CLOUD_REGION=${{ vars.AZ_REGION || 'spaincentral' }}
-          DB_HOST=${{ vars.AZ_DB_HOST }}
-          DB_USER=${{ vars.AZ_DB_USER || 'medcloud' }}
-          DB_NAME=${{ vars.DB_NAME || 'medcloud' }}
-          SEED_DATA=true
-          EOF
-          sed -i 's/^ *//' config.env
+          printf '%s\n' \
+            "CLOUD_PROVIDER=azure" \
+            "CLOUD_REGION=$REGION" \
+            "DB_HOST=$DB_HOST" \
+            "DB_USER=$DB_USER" \
+            "DB_NAME=$DB_NAME" \
+            "SEED_DATA=true" > config.env
+          sed -i "s|value: azure/spaincentral|value: azure/$REGION|" patch-web.yaml
           kubectl kustomize . > /tmp/rendered.yaml
-          grep -E 'image:' /tmp/rendered.yaml
+          grep -E 'image:|DB_HOST|SERVED_BY' -A1 /tmp/rendered.yaml | grep -v '^--$'
 
       - name: Aplicar manifiestos
         run: kubectl apply -k "$OVERLAY"
@@ -176,8 +190,14 @@ jobs:
           kubectl -n "$NAMESPACE" rollout status deploy/medcloud-api --timeout=300s
           kubectl -n "$NAMESPACE" rollout status deploy/medcloud-web --timeout=300s
 
+      - name: Diagnóstico si falla
+        if: failure()
+        run: |
+          kubectl -n "$NAMESPACE" get pods -o wide || true
+          kubectl -n "$NAMESPACE" describe pods | tail -60 || true
+          kubectl -n "$NAMESPACE" logs deploy/medcloud-api --tail=50 || true
+
       - name: Smoke test por el balanceador público
-        id: smoke
         run: |
           for i in $(seq 1 30); do
             ip=$(kubectl -n "$NAMESPACE" get svc medcloud-web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
@@ -186,7 +206,6 @@ jobs:
           done
           [ -n "$ip" ] || { echo "::error::El Service no obtuvo IP pública"; exit 1; }
           url="http://$ip"
-          echo "url=$url" >> "$GITHUB_OUTPUT"
           for i in $(seq 1 12); do
             code=$(curl -s -o /dev/null -w '%{http_code}' "$url/healthz") && [ "$code" = 200 ] && break
             echo "healthz=$code, reintento ($i/12)"; sleep 5
@@ -196,7 +215,7 @@ jobs:
           info=$(curl -s "$url/api/info")
           {
             echo "### MedCloud desplegado en AKS"
-            echo "- URL: $url"
+            echo "- URL: $url (destino del registro app.<dominio> en Cloudflare)"
             echo "- Imagen: \`$IMAGE_TAG\`"
             echo "- X-Served-By: \`$served\`"
             echo "- /api/info: \`$info\`"

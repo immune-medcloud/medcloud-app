@@ -36,8 +36,8 @@ server {
     }
 
     # Readiness global del sitio: 200 solo si la API y su base de datos local
-    # responden. Es el endpoint que consultan los health checks de Route 53 y
-    # las pruebas sintéticas.
+    # responden. Es el endpoint que comprueban el runbook de DR, las alertas de
+    # salud y las pruebas sintéticas.
     location = /healthz {
         access_log off;
         proxy_pass ${API_UPSTREAM}/health/ready;

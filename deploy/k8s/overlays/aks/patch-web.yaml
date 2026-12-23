@@ -1,5 +1,5 @@
 # Entrada pública: el Service crea un Standard Load Balancer en AKS.
-# Su IP pública es el registro PRIMARIO del failover de Route 53.
+# Su IP pública es el destino normal del registro app.<dominio> en Cloudflare (ADR-005).
 apiVersion: v1
 kind: Service
 metadata:
