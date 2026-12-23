@@ -1,5 +1,5 @@
 # Standby en caliente con el mínimo coste: el HPA mantiene 1 réplica de cada
-# componente y escala si Route 53 manda el tráfico aquí.
+# componente; dr-failover lo sube a 2 y el HPA escala si llega más tráfico.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata: { name: medcloud-api }

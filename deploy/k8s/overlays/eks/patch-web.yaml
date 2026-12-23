@@ -1,5 +1,5 @@
 # Entrada pública del standby: el Service crea un Network Load Balancer.
-# Su DNS es el registro SECUNDARIO del failover de Route 53.
+# Su DNS es el destino del registro app.<dominio> en Cloudflare tras un failover (ADR-005).
 # Estas anotaciones las entiende el controlador de AWS integrado en EKS.
 # Si el clúster tiene instalado el AWS Load Balancer Controller, se puede
 # cambiar a aws-load-balancer-type: external + nlb-target-type: ip.

@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -54,10 +54,26 @@ def seed(db: Session) -> None:
     db.commit()
 
 
+def check_legacy_schema() -> None:
+    """Falla al arrancar si la BD tiene la tabla 'appointments' provisional que
+    creaban versiones antiguas de db-replication.yml (medcloud-infra). Sin esta
+    comprobación, create_all la daría por buena y el error saldría al agendar."""
+    insp = inspect(engine)
+    if insp.has_table("appointments"):
+        columns = {c["name"] for c in insp.get_columns("appointments")}
+        if "doctor_id" not in columns:
+            raise RuntimeError(
+                "La tabla 'appointments' tiene el esquema provisional antiguo "
+                "(patient_name, specialty...). Ejecuta db-replication.yml en "
+                "medcloud-infra con la acción 'reset-legacy' y vuelve a desplegar."
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Para el capstone basta create_all; en producción se usaría Alembic
     # ejecutado como Job de K8s / tarea one-off de ECS antes del rollout.
+    check_legacy_schema()
     Base.metadata.create_all(bind=engine)
     if settings.seed_data:
         with SessionLocal() as db:

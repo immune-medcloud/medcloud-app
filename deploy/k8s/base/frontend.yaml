@@ -67,7 +67,7 @@ metadata:
   name: medcloud-web
 spec:
   # Punto de entrada público. En cada overlay se convierte en LoadBalancer:
-  # Standard Load Balancer en AKS y NLB en EKS (destinos de Route 53 failover).
+  # Standard Load Balancer en AKS y NLB en EKS (destinos del DNS de Cloudflare).
   type: ClusterIP
   selector: { app.kubernetes.io/name: medcloud-web }
   ports:

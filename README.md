@@ -8,14 +8,17 @@ Kubernetes gestionado en dos nubes con un esquema **activo-pasivo**:
 |---|---|---|
 | Nube / región | Azure · Spain Central | AWS · eu-south-2 |
 | Kubernetes | AKS | EKS (nodos t4g, Graviton/arm64) |
-| Registro de imágenes | ACR | ECR |
+| Registro de imágenes | ACR (lo crea medcloud-infra) | ECR (lo crea medcloud-infra) |
 | Entrada pública | Standard Load Balancer | Network Load Balancer |
 | Base de datos | PostgreSQL Flexible Server (publicador) | RDS PostgreSQL (suscriptor) |
-| Secreto de la BD | Key Vault | Secrets Manager |
+| Secreto de la BD | Secret de Kubernetes `medcloud-db-secret` desde `DB_PASSWORD` (ADR-004) | ídem |
 | Workflow | `deploy-aks.yml` (automático en `main`) | `deploy-eks.yml` (manual o encadenado) |
 
-Route 53 apunta al balanceador de Azure mientras su health check (`/healthz`) responda, y
-conmuta al NLB de AWS si falla.
+El DNS es neutral (Cloudflare, ADR-005 de `medcloud-infra`): el registro `app.<dominio>` apunta
+al balanceador de Azure y, en un failover, `dr-failover.yml` lo cambia al NLB de AWS. La
+infraestructura (clústeres, bases de datos, registros, identidades OIDC) vive en
+[`medcloud-infra`](https://github.com/immune-medcloud/medcloud-infra); este repo solo contiene la
+aplicación y su despliegue.
 
 ```
 medcloud-app/
@@ -40,7 +43,7 @@ medcloud-app/
 | Endpoint | Quién lo usa | Qué comprueba |
 |---|---|---|
 | `/livez` (nginx) | Probes de Kubernetes, `HEALTHCHECK` de Docker, health probe de los balanceadores | nginx está vivo. No depende de la BD, para no reiniciar pods en cascada si la BD cae |
-| `/healthz` (nginx → API) | **Route 53** y pruebas sintéticas | 200 solo si la API responde **y** su PostgreSQL local responde |
+| `/healthz` (nginx → API) | Runbook de DR, alertas de salud y pruebas sintéticas | 200 solo si la API responde **y** su PostgreSQL local responde |
 | `/health/live`, `/health/ready` (API) | Probes del Deployment de la API | Proceso vivo / conexión a la BD |
 
 Todas las respuestas llevan `X-Served-By` (`azure/spaincentral` o `aws/eu-south-2`) para saber qué nube atendió.
@@ -72,8 +75,11 @@ push a main ──► deploy-aks.yml ──► CI ─► build amd64 ─► Gryp
 manual ───────────────────────────────────────────► deploy-eks.yml
 ```
 
-- **Sin secretos de larga duración**: Azure y AWS se autentican con OIDC. La contraseña de la BD
-  la lee el propio pipeline de Key Vault / Secrets Manager y la vuelca en el Secret `medcloud-db`.
+- **Sin credenciales de nube**: Azure y AWS se autentican con OIDC (ADR-001). La contraseña de
+  la BD viene del secreto `DB_PASSWORD` de GitHub y el pipeline la vuelca en el Secret nativo
+  `medcloud-db-secret` (ADR-004: sin Key Vault ni Secrets Manager).
+- **Descubrimiento de la infraestructura**: el pipeline encuentra el ACR, el PostgreSQL y el RDS
+  por su resource group / identificador, así que no hay que copiar nombres con sufijos aleatorios.
 - **Mismo commit en las dos nubes**: la etiqueta de imagen es el SHA del commit. En ECR las
   etiquetas son inmutables y, si el commit ya está publicado, no se reconstruye.
 - **Actions fijadas por SHA**: tras el ataque a la cadena de suministro de `trivy-action`
@@ -83,81 +89,50 @@ manual ────────────────────────�
 - **Standby**: `deploy-eks.yml` comprueba primero que el clúster EKS existe y está `ACTIVE`
   (en el escenario de costes C se crea con Terraform solo en las sesiones de trabajo).
 
-### Variables del repositorio
+### Variables y secretos
 
-*Settings → Secrets and variables → Actions → Variables*. Ninguna es secreta.
+No hay que crear nada a mano: los scripts `bootstrap-azure.sh` y `bootstrap-aws.sh` de
+`medcloud-infra` ya cargan en este repo `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+`AZURE_SUBSCRIPTION_ID`, `AZURE_LOCATION`, `AWS_ROLE_ARN`, `AWS_REGION` y el secreto
+`DB_PASSWORD`. El resto tiene valores por defecto alineados con el OpenTofu:
 
-**Azure (primario)**
+| Variable (opcional) | Por defecto |
+|---|---|
+| `AKS_RESOURCE_GROUP` / `AKS_CLUSTER_NAME` | `rg-medcloud-azure-primary` / `aks-medcloud-primary` |
+| `ACR_NAME` / `AZ_DB_HOST` | se descubren en el resource group |
+| `EKS_CLUSTER_NAME` / `RDS_INSTANCE_ID` | `eks-medcloud-secondary` / `rds-medcloud-secondary` |
+| `AWS_DB_HOST` | se descubre a partir del RDS |
+| `DB_USER` / `DB_NAME` | `pgadmin` / `medcloud` |
+| `SCAN_FAIL_ON` | `critical` |
+| `EKS_AUTO_DEPLOY` | sin definir (pon `true` para desplegar el standby tras cada despliegue en AKS) |
 
-| Variable | Ejemplo | Obligatoria |
-|---|---|---|
-| `AZURE_CLIENT_ID` | client ID de la identidad con credencial federada | sí |
-| `AZURE_TENANT_ID` | ID del tenant | sí |
-| `AZURE_SUBSCRIPTION_ID` | ID de la suscripción | sí |
-| `ACR_NAME` | `acrmedcloud` (sin `.azurecr.io`) | sí |
-| `AKS_RESOURCE_GROUP` | `rg-medcloud` | sí |
-| `AKS_CLUSTER_NAME` | `aks-medcloud` | sí |
-| `AZ_DB_HOST` | `psql-medcloud.postgres.database.azure.com` | sí |
-| `AZ_DB_USER` | `medcloud` (por defecto) | no |
-| `AZ_KEY_VAULT_NAME` | `kv-medcloud`. Si no se define, el Secret `medcloud-db` debe existir ya | recomendada |
-| `AZ_DB_PASSWORD_SECRET` | nombre del secreto en Key Vault (`db-password` por defecto) | no |
-| `AZ_REGION` | `spaincentral` (por defecto) | no |
+### Identidades OIDC
 
-**AWS (DRP)**
+La credencial federada de Azure y el rol IAM de AWS confían en la **rama `main`** de este repo
+(sujeto con IDs numéricos de organización y repositorio). Por eso los jobs de despliegue no usan
+`environment` y `deploy-eks.yml` debe lanzarse desde `main`. Si se quiere aprobación manual por
+despliegue, hay que añadir en los bootstrap los sujetos `environment:<nombre>` y volver a poner
+`environment` en los jobs.
 
-| Variable | Ejemplo | Obligatoria |
-|---|---|---|
-| `AWS_ROLE_ARN` | `arn:aws:iam::123456789012:role/medcloud-github-deploy` | sí |
-| `AWS_REGION` | `eu-south-2` | sí |
-| `EKS_CLUSTER_NAME` | `eks-medcloud` | sí |
-| `AWS_DB_HOST` | endpoint de RDS | sí |
-| `AWS_DB_USER` | `medcloud` (por defecto) | no |
-| `AWS_DB_SECRET_ID` | nombre o ARN del secreto. Admite texto plano o el JSON de RDS | recomendada |
-| `EKS_AUTO_DEPLOY` | `true` para desplegar el standby tras cada despliegue en AKS | no |
+### Requisitos en medcloud-infra
 
-**Comunes**: `DB_NAME` (`medcloud` por defecto) y `SCAN_FAIL_ON` (`critical` por defecto).
-
-Crea además los **environments** `azure-prod` y `aws-drp` (*Settings → Environments*). Se
-les pueden añadir revisores obligatorios para aprobar cada despliegue.
-
-### Requisitos en Azure (una vez)
-
-1. **Identidad para GitHub** (app registration o identidad administrada) con una credencial
-   federada:
-   - Issuer `https://token.actions.githubusercontent.com`
-   - Subject `repo:immune-medcloud/medcloud-app:environment:azure-prod`
-   - Audience `api://AzureADTokenExchange`
-2. **Roles de esa identidad**:
-   - `AcrPush` en el ACR.
-   - `Azure Kubernetes Service Cluster User Role` en el AKS, más permisos dentro del clúster: `Azure Kubernetes Service RBAC Writer` sobre el namespace `medcloud` si el clúster usa Azure RBAC, o un RoleBinding si usa RBAC de Kubernetes.
-   - `Key Vault Secrets User` en el Key Vault.
-3. **ACR conectado al AKS** para que los nodos puedan descargar las imágenes:
-   `az aks update -g <rg> -n <aks> --attach-acr <acr>`.
-4. **Firewall de PostgreSQL**: debe permitir la IP de salida del AKS.
-
-### Requisitos en AWS (una vez)
-
-1. **Proveedor OIDC** `token.actions.githubusercontent.com` en IAM.
-2. **Rol** `medcloud-github-deploy` con la condición de confianza
-   `token.actions.githubusercontent.com:sub = repo:immune-medcloud/medcloud-app:environment:aws-drp`
-   y `aud = sts.amazonaws.com`.
-3. **Permisos del rol**:
-   - ECR: push, más `ecr:CreateRepository` y `ecr:DescribeImages`.
-   - `eks:DescribeCluster`.
-   - `secretsmanager:GetSecretValue` sobre el secreto de la BD.
-4. **Acceso del rol al clúster** mediante una access entry de EKS con la política
-   `AmazonEKSClusterAdminPolicy` (o `AmazonEKSEditPolicy` limitada al namespace `medcloud`).
-   Si el clúster se recrea con Terraform, la access entry debe formar parte del módulo.
-5. **Nodos**: el node group necesita `AmazonEC2ContainerRegistryReadOnly` (lo trae por defecto)
-   y el add-on **metrics-server** para que funcione el HPA.
-6. **Red**: el security group de RDS debe permitir el puerto 5432 desde los nodos de EKS.
+1. **Registros de imágenes** (ADR-006): un ACR Basic con `AcrPull` para la identidad kubelet del
+   AKS y los repositorios ECR `medcloud-api` y `medcloud-web`. Para que OpenTofu pueda dar
+   `AcrPull`, el bootstrap de Azure concede a la identidad de GitHub `Role Based Access Control
+   Administrator` restringido por condición ABAC a ese único rol.
+2. **Replicación** (`db-replication.yml`): publica las tablas de la aplicación (`doctors`,
+   `patients`, `appointments`). Orden en un entorno nuevo: aplicar la infraestructura →
+   desplegar la app en AKS y en EKS (crean el esquema) → lanzar `db-replication` con `configure`.
+   Si la base de datos tiene la tabla `appointments` provisional de versiones anteriores, la API
+   no arranca y lo indica en el log: hay que lanzar `db-replication` con `reset-legacy`.
+3. **EKS**: el add-on `metrics-server` es necesario para que funcione el HPA.
 
 ## Equivalencias AKS ↔ EKS
 
 | Concepto | AKS | EKS |
 |---|---|---|
 | Identidad del pipeline | Credencial federada en Entra ID | Rol IAM con proveedor OIDC |
-| Acceso al clúster | Azure RBAC / kubelogin | Access entries |
+| Acceso al clúster | Credenciales del AKS (cuentas locales) | Access entry del rol OIDC (OpenTofu) |
 | Entrada pública | `Service type=LoadBalancer` → Standard LB | `Service type=LoadBalancer` → NLB |
 | Arquitectura de nodos | amd64 (B2s) | arm64 (t4g) → imágenes multi-arch |
 | Datos iniciales | `SEED_DATA=true` | `SEED_DATA=false` (llegan por replicación) |
