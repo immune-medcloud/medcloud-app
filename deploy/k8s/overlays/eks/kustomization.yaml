@@ -1,0 +1,24 @@
+# Overlay para Amazon EKS (eu-south-2, nube SECUNDARIA / DRP, standby en caliente).
+# Lo aplica .github/workflows/deploy-eks.yml (mismo proceso que AKS).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: medcloud
+resources:
+  - ../../base
+
+images:
+  - name: medcloud-api
+    newName: REGISTRY/medcloud-api
+    newTag: latest
+  - name: medcloud-web
+    newName: REGISTRY/medcloud-web
+    newTag: latest
+
+configMapGenerator:
+  - name: medcloud-api-config
+    behavior: merge
+    envs: [config.env]
+
+patches:
+  - path: patch-web.yaml
+  - path: patch-standby-size.yaml

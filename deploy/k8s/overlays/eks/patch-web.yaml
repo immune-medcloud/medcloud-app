@@ -1,0 +1,30 @@
+# Entrada pública del standby: el Service crea un Network Load Balancer.
+# Su DNS es el registro SECUNDARIO del failover de Route 53.
+# Estas anotaciones las entiende el controlador de AWS integrado en EKS.
+# Si el clúster tiene instalado el AWS Load Balancer Controller, se puede
+# cambiar a aws-load-balancer-type: external + nlb-target-type: ip.
+apiVersion: v1
+kind: Service
+metadata:
+  name: medcloud-web
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /livez
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: medcloud-web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          env:
+            - name: SERVED_BY
+              value: aws/eu-south-2

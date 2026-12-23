@@ -1,0 +1,17 @@
+# El backend solo acepta tráfico del frontend: la API no queda expuesta
+# directamente. Requiere un motor de network policy en AKS (Azure NPM,
+# Calico o Cilium; se elige al crear el clúster).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: medcloud-api-allow-web
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: medcloud-api }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: medcloud-web }
+      ports:
+        - { protocol: TCP, port: 8000 }

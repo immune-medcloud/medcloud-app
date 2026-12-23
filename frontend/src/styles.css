@@ -1,0 +1,37 @@
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: #1f2937;
+  background: #f3f6f9;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.page { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+h1 { margin: 0; color: #0b5c73; font-size: 1.8rem; }
+h2 { margin: 0 0 12px; font-size: 1.1rem; }
+.badge { font-size: .8rem; padding: 4px 10px; border-radius: 999px; background: #e5e7eb; }
+.badge-azure { background: #dbeafe; color: #1e40af; }
+.badge-aws { background: #ffedd5; color: #9a3412; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.card { background: #fff; border-radius: 10px; padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+form { display: flex; flex-direction: column; gap: 8px; }
+input, select { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+button { padding: 10px; border: 0; border-radius: 6px; background: #0b5c73; color: #fff; font: inherit; cursor: pointer; }
+button:hover { background: #094a5d; }
+button.link { background: none; color: #b91c1c; padding: 0; }
+table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #e5e7eb; }
+tr.cancelled td { color: #9ca3af; text-decoration: line-through; }
+tr.cancelled td:last-child { text-decoration: none; }
+.msg { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; }
+.msg-ok { background: #dcfce7; color: #166534; }
+.msg-error { background: #fee2e2; color: #991b1b; }
+.muted { color: #6b7280; }
+.slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 6px; }
+.slot { padding: 7px 0; background: #e6f2f5; color: #0b5c73; font-size: .85rem; }
+.slot:hover { background: #cfe6ec; }
+.slot.selected { background: #0b5c73; color: #fff; }
+.slot:disabled { background: #f1f5f9; color: #b6c0cc; cursor: not-allowed; text-decoration: line-through; }
+button:disabled { opacity: .6; cursor: not-allowed; }
+.hint { margin: 0; font-size: .8rem; color: #6b7280; }
+.hint.warn { color: #b45309; }

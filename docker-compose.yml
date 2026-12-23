@@ -1,0 +1,49 @@
+# Entorno local: mismo par de imágenes que irán a AKS y ECS.
+#   docker compose up --build   ->  http://localhost:8080
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: medcloud
+      POSTGRES_USER: medcloud
+      POSTGRES_PASSWORD: medcloud-local
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medcloud -d medcloud"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    image: medcloud-api:local
+    environment:
+      DB_HOST: db
+      DB_USER: medcloud
+      DB_PASSWORD: medcloud-local
+      DB_NAME: medcloud
+      DB_SSLMODE: disable
+      CLOUD_PROVIDER: local
+      CLOUD_REGION: docker
+      CLINIC_TIMEZONE: Europe/Madrid
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"   # opcional: Swagger en http://localhost:8000/api/docs
+
+  frontend:
+    build: ./frontend
+    image: medcloud-web:local
+    environment:
+      API_UPSTREAM: http://backend:8000
+      SERVED_BY: local/docker
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:

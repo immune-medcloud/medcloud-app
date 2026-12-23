@@ -1,0 +1,266 @@
+# Despliegue en Amazon EKS (eu-south-2) · nube SECUNDARIA (DRP, standby en caliente).
+#
+# Mismo proceso que deploy-aks.yml: CI ─► build + escaneo ─► push a ECR ─►
+# kubectl apply -k ─► smoke test. Diferencias:
+#   - Imágenes multi-arquitectura (amd64 + arm64): los nodos t4g de EKS son Graviton.
+#   - SEED_DATA=false: RDS recibe los datos por replicación lógica desde Azure.
+#   - Se lanza a mano (workflow_dispatch), porque en el escenario de costes C el
+#     clúster EKS se crea solo en las sesiones de trabajo. Si la variable
+#     EKS_AUTO_DEPLOY vale "true", también se lanza solo tras cada despliegue
+#     correcto en AKS, con el mismo commit, para que el standby no se quede atrás.
+#
+# Autenticación con AWS por OIDC (sin claves de acceso). El rol IAM debe confiar en:
+#     token.actions.githubusercontent.com:sub = repo:immune-medcloud/medcloud-app:environment:aws-drp
+name: Deploy EKS (DRP)
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Deploy AKS (primario)"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write   # token OIDC para AWS STS
+
+concurrency:
+  group: deploy-eks
+  cancel-in-progress: false
+
+env:
+  # Desde workflow_run se despliega exactamente el commit que acaba de ir a AKS
+  IMAGE_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+  NAMESPACE: medcloud
+  OVERLAY: deploy/k8s/overlays/eks
+  SCAN_FAIL_ON: ${{ vars.SCAN_FAIL_ON || 'critical' }}
+
+jobs:
+  ci:
+    # Desde workflow_run el CI ya pasó en el despliegue de AKS
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Build y despliegue en EKS
+    needs: ci
+    if: >-
+      always() &&
+      (needs.ci.result == 'success' ||
+       (needs.ci.result == 'skipped' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        vars.EKS_AUTO_DEPLOY == 'true'))
+    runs-on: ubuntu-latest
+    environment:
+      name: aws-drp
+      url: ${{ steps.smoke.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.IMAGE_TAG }}
+
+      - name: Comprobar variables
+        env:
+          REQUIRED: AWS_ROLE_ARN AWS_REGION EKS_CLUSTER_NAME AWS_DB_HOST
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+          AWS_DB_HOST: ${{ vars.AWS_DB_HOST }}
+        run: |
+          missing=0
+          for v in $REQUIRED; do
+            if [ -z "${!v}" ]; then echo "::error::Falta la variable $v"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Credenciales de AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Comprobar que el clúster existe
+        run: |
+          status=$(aws eks describe-cluster --name "${{ vars.EKS_CLUSTER_NAME }}" --query cluster.status --output text 2>/dev/null || true)
+          if [ "$status" != "ACTIVE" ]; then
+            echo "::error::El clúster EKS '${{ vars.EKS_CLUSTER_NAME }}' no está ACTIVE (estado: ${status:-no existe}). Créalo con Terraform antes de desplegar."
+            exit 1
+          fi
+
+      - name: Login en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Repositorios ECR (se crean si no existen) y comprobar si la imagen ya está
+        id: repos
+        run: |
+          build=false
+          for repo in medcloud-api medcloud-web; do
+            if ! aws ecr describe-repositories --repository-names "$repo" >/dev/null 2>&1; then
+              aws ecr create-repository --repository-name "$repo" \
+                --image-tag-mutability IMMUTABLE \
+                --image-scanning-configuration scanOnPush=true \
+                --tags Key=project,Value=medcloud >/dev/null
+              echo "Creado repositorio ECR $repo"
+            fi
+            if ! aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+              build=true
+            fi
+          done
+          # Etiquetas inmutables: si este commit ya está en ECR no se vuelve a construir
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      # ---------- Imágenes multi-arch ----------
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.repos.outputs.build == 'true'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.repos.outputs.build == 'true'
+
+      # Primero se construye la variante amd64 en local para escanearla; si
+      # pasa, se publica la imagen multi-arch (reutiliza la caché).
+      - name: Build medcloud-api (amd64, para escanear)
+        if: steps.repos.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          platforms: linux/amd64
+          load: true
+          tags: scan/medcloud-api:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=backend-amd64
+
+      - name: Build medcloud-web (amd64, para escanear)
+        if: steps.repos.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          platforms: linux/amd64
+          load: true
+          tags: scan/medcloud-web:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=frontend-amd64
+
+      - name: Escanear medcloud-api (Grype)
+        if: steps.repos.outputs.build == 'true'
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: scan/medcloud-api:${{ env.IMAGE_TAG }}
+          severity-cutoff: ${{ env.SCAN_FAIL_ON }}
+          only-fixed: true
+          output-format: table
+
+      - name: Escanear medcloud-web (Grype)
+        if: steps.repos.outputs.build == 'true'
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: scan/medcloud-web:${{ env.IMAGE_TAG }}
+          severity-cutoff: ${{ env.SCAN_FAIL_ON }}
+          only-fixed: true
+          output-format: table
+
+      - name: Publicar medcloud-api (amd64 + arm64)
+        if: steps.repos.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false   # manifiesto más simple en ECR
+          tags: ${{ steps.ecr.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
+          cache-from: |
+            type=gha,scope=backend-amd64
+            type=gha,scope=backend-arm64
+          cache-to: type=gha,mode=max,scope=backend-arm64
+
+      - name: Publicar medcloud-web (amd64 + arm64)
+        if: steps.repos.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
+          cache-from: |
+            type=gha,scope=frontend-amd64
+            type=gha,scope=frontend-arm64
+          cache-to: type=gha,mode=max,scope=frontend-arm64
+
+      # ---------- Despliegue ----------
+      - name: Credenciales del clúster
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}" --region "${{ vars.AWS_REGION }}"
+
+      - name: Namespace y secreto de la base de datos (desde Secrets Manager)
+        env:
+          SECRET_ID: ${{ vars.AWS_DB_SECRET_ID }}
+        run: |
+          kubectl apply -f deploy/k8s/base/namespace.yaml
+          if [ -n "$SECRET_ID" ]; then
+            raw=$(aws secretsmanager get-secret-value --secret-id "$SECRET_ID" --query SecretString --output text)
+            # Admite secreto en texto plano o JSON {"username":..,"password":..} (formato de RDS)
+            if echo "$raw" | jq -e 'type == "object" and has("password")' >/dev/null 2>&1; then
+              pw=$(echo "$raw" | jq -r .password)
+            else
+              pw="$raw"
+            fi
+            echo "::add-mask::$pw"
+            kubectl -n "$NAMESPACE" create secret generic medcloud-db \
+              --from-literal=DB_PASSWORD="$pw" --dry-run=client -o yaml | kubectl apply -f -
+            echo "Secreto medcloud-db sincronizado desde Secrets Manager"
+          elif ! kubectl -n "$NAMESPACE" get secret medcloud-db >/dev/null 2>&1; then
+            echo "::error::No existe el Secret medcloud-db y AWS_DB_SECRET_ID no está definida"
+            exit 1
+          fi
+
+      - name: Preparar overlay (imágenes y configuración)
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          cd "$OVERLAY"
+          sed -i "s|REGISTRY/|$REGISTRY/|; s|newTag: latest|newTag: $IMAGE_TAG|g" kustomization.yaml
+          cat > config.env <<EOF
+          CLOUD_PROVIDER=aws
+          CLOUD_REGION=${{ vars.AWS_REGION }}
+          DB_HOST=${{ vars.AWS_DB_HOST }}
+          DB_USER=${{ vars.AWS_DB_USER || 'medcloud' }}
+          DB_NAME=${{ vars.DB_NAME || 'medcloud' }}
+          SEED_DATA=false
+          EOF
+          sed -i 's/^ *//' config.env
+          # el frontend del standby se identifica con la región real
+          sed -i "s|value: aws/eu-south-2|value: aws/${{ vars.AWS_REGION }}|" patch-web.yaml
+          kubectl kustomize . > /tmp/rendered.yaml
+          grep -E 'image:|SEED_DATA' /tmp/rendered.yaml
+
+      - name: Aplicar manifiestos
+        run: kubectl apply -k "$OVERLAY"
+
+      - name: Esperar el rollout
+        run: |
+          kubectl -n "$NAMESPACE" rollout status deploy/medcloud-api --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status deploy/medcloud-web --timeout=300s
+
+      - name: Smoke test por el NLB
+        id: smoke
+        run: |
+          for i in $(seq 1 30); do
+            host=$(kubectl -n "$NAMESPACE" get svc medcloud-web -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$host" ] && break
+            echo "Esperando el DNS del NLB... ($i/30)"; sleep 10
+          done
+          [ -n "$host" ] || { echo "::error::El Service no obtuvo NLB"; exit 1; }
+          url="http://$host"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          # Un NLB nuevo tarda unos minutos en resolver y registrar destinos
+          for i in $(seq 1 36); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$url/healthz") && [ "$code" = 200 ] && break
+            echo "healthz=$code, reintento ($i/36)"; sleep 10
+          done
+          [ "$code" = 200 ] || { echo "::error::/healthz devolvió $code: el standby NO está listo (¿la API llega a RDS?)"; exit 1; }
+          served=$(curl -sI "$url/" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by"{print $2}')
+          info=$(curl -s "$url/api/info")
+          {
+            echo "### Standby MedCloud desplegado en EKS"
+            echo "- URL del NLB (registro secundario de Route 53): $url"
+            echo "- Imagen: \`$IMAGE_TAG\`"
+            echo "- X-Served-By: \`$served\`"
+            echo "- /api/info: \`$info\`"
+          } >> "$GITHUB_STEP_SUMMARY"

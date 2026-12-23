@@ -1,0 +1,11 @@
+# Standby en caliente con el mínimo coste: el HPA mantiene 1 réplica de cada
+# componente y escala si Route 53 manda el tráfico aquí.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: medcloud-api }
+spec: { minReplicas: 1, maxReplicas: 4 }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: medcloud-web }
+spec: { minReplicas: 1, maxReplicas: 4 }

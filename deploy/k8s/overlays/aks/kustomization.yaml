@@ -1,0 +1,26 @@
+# Overlay para Azure Kubernetes Service (Spain Central, nube PRIMARIA).
+# Lo aplica .github/workflows/deploy-aks.yml:
+#   - fija las imágenes con `kustomize edit set image` (ACR + SHA del commit)
+#   - reescribe config.env con los valores de las variables del repositorio
+#   - crea el Secret medcloud-db leyendo la contraseña de Key Vault
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: medcloud
+resources:
+  - ../../base
+
+images:
+  - name: medcloud-api
+    newName: REGISTRY/medcloud-api
+    newTag: latest
+  - name: medcloud-web
+    newName: REGISTRY/medcloud-web
+    newTag: latest
+
+configMapGenerator:
+  - name: medcloud-api-config
+    behavior: merge
+    envs: [config.env]
+
+patches:
+  - path: patch-web.yaml

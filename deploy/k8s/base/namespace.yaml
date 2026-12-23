@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: medcloud
+  labels:
+    # Pod Security Admission: las imágenes ya corren sin root y cumplen "restricted"
+    pod-security.kubernetes.io/enforce: restricted
