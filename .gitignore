@@ -1,0 +1,12 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+*.db
+.env
+deploy/ecs/ecs.env
+
+# logs de los scripts locales
+levantar-local.log
+.DS_Store

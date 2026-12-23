@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: medcloud-web
+  labels: { app.kubernetes.io/name: medcloud-web, app.kubernetes.io/part-of: medcloud }
+spec:
+  # sin "replicas": lo gestiona el HPA (si se fijara aquí, cada despliegue lo reiniciaría)
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: medcloud-web }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: medcloud-web, app.kubernetes.io/part-of: medcloud }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: medcloud-web }
+      containers:
+        - name: web
+          image: medcloud-web
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            # nginx no usa los dominios de búsqueda de resolv.conf de forma fiable: FQDN
+            - name: API_UPSTREAM
+              value: http://medcloud-api.medcloud.svc.cluster.local:8000
+            - name: SERVED_BY            # el overlay pone azure/spaincentral o aws/eu-south-2
+              value: local/k8s
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits:   { cpu: 250m, memory: 128Mi }
+          livenessProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 5
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "5"] }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:   # rutas donde nginx necesita escribir
+            - { name: conf, mountPath: /etc/nginx/conf.d }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: conf, emptyDir: {} }
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: medcloud-web
+spec:
+  # Punto de entrada público. En cada overlay se convierte en LoadBalancer:
+  # Standard Load Balancer en AKS y NLB en EKS (destinos de Route 53 failover).
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: medcloud-web }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: medcloud-web
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: medcloud-web }
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: medcloud-web
+spec:
+  maxUnavailable: 1   # válido con 1 o 2 réplicas sin bloquear el drenado del nodo
+  selector:
+    matchLabels: { app.kubernetes.io/name: medcloud-web }

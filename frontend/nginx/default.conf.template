@@ -1,0 +1,81 @@
+# Plantilla procesada por envsubst al arrancar (imagen oficial de nginx).
+#
+# Variables:
+#   API_UPSTREAM  URL interna del backend
+#                   AKS / EKS: http://medcloud-api.medcloud.svc.cluster.local:8000
+#                   local:     http://backend:8000   (docker compose)
+#   SERVED_BY     nube/región que atiende (azure/spaincentral, aws/eu-south-2, local/docker)
+#
+# API_UPSTREAM se resuelve UNA vez al arrancar con el resolver del sistema. Es
+# correcto porque la ClusterIP del Service de Kubernetes es estable.
+
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    server_tokens off;
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    # OJO: en nginx un add_header dentro de un location anula los del server,
+    # por eso las cabeceras comunes se repiten en cada location que añade otras.
+    add_header X-Served-By "${SERVED_BY}" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    # Liveness: nginx está vivo. Lo usan las probes de Kubernetes y el
+    # HEALTHCHECK de Docker. No depende de la base de datos (evita reinicios
+    # en cascada si la BD cae).
+    location = /livez {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    # Readiness global del sitio: 200 solo si la API y su base de datos local
+    # responden. Es el endpoint que consultan los health checks de Route 53 y
+    # las pruebas sintéticas.
+    location = /healthz {
+        access_log off;
+        proxy_pass ${API_UPSTREAM}/health/ready;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3s;
+        proxy_hide_header X-Served-By;
+    }
+
+    # API
+    location /api/ {
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        # el backend ya pone su propio X-Served-By; evitamos duplicarlo
+        proxy_hide_header X-Served-By;
+    }
+
+    # Assets con hash en el nombre: caché larga
+    location /assets/ {
+        add_header Cache-Control "public, immutable" always;
+        add_header X-Served-By "${SERVED_BY}" always;
+        add_header X-Content-Type-Options nosniff always;
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    # SPA fallback: index.html nunca se cachea (así un despliegue nuevo se ve al instante)
+    location / {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Served-By "${SERVED_BY}" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        try_files $uri $uri/ /index.html;
+    }
+}

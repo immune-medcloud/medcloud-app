@@ -1,0 +1,203 @@
+# Despliegue en Azure Kubernetes Service (Spain Central) · nube PRIMARIA.
+#
+# push a main ─► CI ─► build + escaneo ─► push a ACR ─► kubectl apply -k ─► smoke test
+#
+# Autenticación con Azure por OIDC (sin secretos en GitHub). La identidad
+# federada debe confiar en el subject:
+#     repo:immune-medcloud/medcloud-app:environment:azure-prod
+# Variables necesarias: ver la sección "CI/CD" del README.
+name: Deploy AKS (primario)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - backend/**
+      - frontend/**
+      - deploy/k8s/**
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # token OIDC para Entra ID
+
+concurrency:
+  group: deploy-aks
+  cancel-in-progress: false   # nunca cortar un despliegue a medias
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+  NAMESPACE: medcloud
+  OVERLAY: deploy/k8s/overlays/aks
+  SCAN_FAIL_ON: ${{ vars.SCAN_FAIL_ON || 'critical' }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Build y despliegue en AKS
+    needs: ci
+    runs-on: ubuntu-latest
+    environment:
+      name: azure-prod
+      url: ${{ steps.smoke.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Comprobar variables
+        env:
+          REQUIRED: AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID ACR_NAME AKS_RESOURCE_GROUP AKS_CLUSTER_NAME AZ_DB_HOST
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          AKS_RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP }}
+          AKS_CLUSTER_NAME: ${{ vars.AKS_CLUSTER_NAME }}
+          AZ_DB_HOST: ${{ vars.AZ_DB_HOST }}
+        run: |
+          missing=0
+          for v in $REQUIRED; do
+            if [ -z "${!v}" ]; then echo "::error::Falta la variable $v"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Login en Azure (OIDC)
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Login en ACR
+        id: acr
+        run: |
+          az acr login --name "${{ vars.ACR_NAME }}"
+          echo "registry=$(az acr show --name '${{ vars.ACR_NAME }}' --query loginServer -o tsv)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # ---------- Imágenes (nodos de AKS: amd64) ----------
+      - name: Build medcloud-api
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.acr.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=backend-amd64
+          cache-to: type=gha,mode=max,scope=backend-amd64
+
+      - name: Build medcloud-web
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.acr.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=frontend-amd64
+          cache-to: type=gha,mode=max,scope=frontend-amd64
+
+      - name: Escanear medcloud-api (Grype)
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.acr.outputs.registry }}/medcloud-api:${{ env.IMAGE_TAG }}
+          severity-cutoff: ${{ env.SCAN_FAIL_ON }}
+          only-fixed: true
+          output-format: table
+
+      - name: Escanear medcloud-web (Grype)
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.acr.outputs.registry }}/medcloud-web:${{ env.IMAGE_TAG }}
+          severity-cutoff: ${{ env.SCAN_FAIL_ON }}
+          only-fixed: true
+          output-format: table
+
+      - name: Publicar en ACR
+        env:
+          REGISTRY: ${{ steps.acr.outputs.registry }}
+        run: |
+          docker push "$REGISTRY/medcloud-api:$IMAGE_TAG"
+          docker push "$REGISTRY/medcloud-web:$IMAGE_TAG"
+
+      # ---------- Despliegue ----------
+      - name: Instalar kubectl y kubelogin
+        run: sudo az aks install-cli --only-show-errors
+
+      - name: Credenciales del clúster
+        uses: azure/aks-set-context@883bdc8d8d1d0fd87e66cc4ba6f0b618f9eb5281 # v5.0.1
+        with:
+          resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
+          use-kubelogin: "true"
+
+      - name: Namespace y secreto de la base de datos (desde Key Vault)
+        env:
+          KEY_VAULT: ${{ vars.AZ_KEY_VAULT_NAME }}
+          SECRET_NAME: ${{ vars.AZ_DB_PASSWORD_SECRET || 'db-password' }}
+        run: |
+          kubectl apply -f deploy/k8s/base/namespace.yaml
+          if [ -n "$KEY_VAULT" ]; then
+            pw=$(az keyvault secret show --vault-name "$KEY_VAULT" --name "$SECRET_NAME" --query value -o tsv)
+            echo "::add-mask::$pw"
+            kubectl -n "$NAMESPACE" create secret generic medcloud-db \
+              --from-literal=DB_PASSWORD="$pw" --dry-run=client -o yaml | kubectl apply -f -
+            echo "Secreto medcloud-db sincronizado desde Key Vault $KEY_VAULT"
+          elif ! kubectl -n "$NAMESPACE" get secret medcloud-db >/dev/null 2>&1; then
+            echo "::error::No existe el Secret medcloud-db y AZ_KEY_VAULT_NAME no está definida"
+            exit 1
+          fi
+
+      - name: Preparar overlay (imágenes y configuración)
+        env:
+          REGISTRY: ${{ steps.acr.outputs.registry }}
+        run: |
+          cd "$OVERLAY"
+          sed -i "s|REGISTRY/|$REGISTRY/|; s|newTag: latest|newTag: $IMAGE_TAG|g" kustomization.yaml
+          cat > config.env <<EOF
+          CLOUD_PROVIDER=azure
+          CLOUD_REGION=${{ vars.AZ_REGION || 'spaincentral' }}
+          DB_HOST=${{ vars.AZ_DB_HOST }}
+          DB_USER=${{ vars.AZ_DB_USER || 'medcloud' }}
+          DB_NAME=${{ vars.DB_NAME || 'medcloud' }}
+          SEED_DATA=true
+          EOF
+          sed -i 's/^ *//' config.env
+          kubectl kustomize . > /tmp/rendered.yaml
+          grep -E 'image:' /tmp/rendered.yaml
+
+      - name: Aplicar manifiestos
+        run: kubectl apply -k "$OVERLAY"
+
+      - name: Esperar el rollout
+        run: |
+          kubectl -n "$NAMESPACE" rollout status deploy/medcloud-api --timeout=300s
+          kubectl -n "$NAMESPACE" rollout status deploy/medcloud-web --timeout=300s
+
+      - name: Smoke test por el balanceador público
+        id: smoke
+        run: |
+          for i in $(seq 1 30); do
+            ip=$(kubectl -n "$NAMESPACE" get svc medcloud-web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$ip" ] && break
+            echo "Esperando IP pública del Load Balancer... ($i/30)"; sleep 10
+          done
+          [ -n "$ip" ] || { echo "::error::El Service no obtuvo IP pública"; exit 1; }
+          url="http://$ip"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$url/healthz") && [ "$code" = 200 ] && break
+            echo "healthz=$code, reintento ($i/12)"; sleep 5
+          done
+          [ "$code" = 200 ] || { echo "::error::/healthz devolvió $code (¿la API llega a PostgreSQL?)"; exit 1; }
+          served=$(curl -sI "$url/" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by"{print $2}')
+          info=$(curl -s "$url/api/info")
+          {
+            echo "### MedCloud desplegado en AKS"
+            echo "- URL: $url"
+            echo "- Imagen: \`$IMAGE_TAG\`"
+            echo "- X-Served-By: \`$served\`"
+            echo "- /api/info: \`$info\`"
+          } >> "$GITHUB_STEP_SUMMARY"
