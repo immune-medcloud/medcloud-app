@@ -10,9 +10,26 @@ COPY . .
 RUN npm run build
 
 # ---------- Etapa 2: servir con nginx sin root ----------
-# nginx-unprivileged corre como UID 101 y escucha en 8080 (no necesita
-# NET_BIND_SERVICE ni root: cumple Pod Security "restricted" en AKS).
-FROM nginxinc/nginx-unprivileged:1.27-alpine
+# Imagen OFICIAL de nginx, rama estable 1.30, variante "slim" (sin los módulos
+# de imagen y XSLT: libxml2, libxslt, libpng, tiff... que no usamos).
+# No usamos nginxinc/nginx-unprivileged porque su publicación se quedó atrás
+# (1.30.6) y Grype marcaba CVE críticos corregidos en nginx >= 1.30.7.
+FROM nginx:1.30-alpine-slim
+
+# 1) Parches de Alpine publicados después de construirse la imagen base.
+# 2) Mismos ajustes que nginx-unprivileged para correr como UID 101 y en el
+#    puerto 8080 (Pod Security "restricted" en AKS, sin NET_BIND_SERVICE):
+#    sin directiva "user", PID y temporales en /tmp, permisos de escritura
+#    donde el entrypoint genera la configuración desde las plantillas.
+RUN apk upgrade --no-cache \
+ && sed -i '/^user /d' /etc/nginx/nginx.conf \
+ && sed -i 's,/var/run/nginx.pid,/tmp/nginx.pid,; s,/run/nginx.pid,/tmp/nginx.pid,' /etc/nginx/nginx.conf \
+ && sed -i '/^http {/a \    client_body_temp_path /tmp/client_temp;\n    proxy_temp_path /tmp/proxy_temp;\n    fastcgi_temp_path /tmp/fastcgi_temp;\n    uwsgi_temp_path /tmp/uwsgi_temp;\n    scgi_temp_path /tmp/scgi_temp;' /etc/nginx/nginx.conf \
+ && rm -f /etc/nginx/conf.d/default.conf \
+ && chown -R 101:0 /var/cache/nginx /etc/nginx/conf.d \
+ && chmod -R g+w /var/cache/nginx /etc/nginx/conf.d
+
+USER 101
 
 LABEL org.opencontainers.image.title="medcloud-web" \
       org.opencontainers.image.description="Frontend de citas médicas (React + nginx)"
