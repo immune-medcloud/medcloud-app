@@ -1,139 +1,114 @@
 # MedCloud · medcloud-app
 
-Aplicación de citas médicas del Capstone del Máster en Cloud Architecture & DevOps (IMMUNE).
-Backend (FastAPI) y frontend (React + nginx) en contenedores separados, desplegados en
-Kubernetes gestionado en dos nubes con un esquema **activo-pasivo**:
+> [Versión en español](./README.es.md)
 
-| | Primario | Secundario (DRP, standby en caliente) |
-|---|---|---|
-| Nube / región | Azure · Spain Central | AWS · eu-south-2 |
-| Kubernetes | AKS | EKS (nodos t4g, Graviton/arm64) |
-| Registro de imágenes | ACR (lo crea medcloud-infra) | ECR (lo crea medcloud-infra) |
-| Entrada pública | Standard Load Balancer | Network Load Balancer |
-| Base de datos | PostgreSQL Flexible Server (publicador) | RDS PostgreSQL (suscriptor) |
-| Secreto de la BD | Secret de Kubernetes `medcloud-db-secret` desde `DB_PASSWORD` (ADR-004) | ídem |
-| Workflow | `deploy-aks.yml` (automático en `main`) | `deploy-eks.yml` (manual o encadenado) |
+Clinical appointment booking application for the IMMUNE Master's in Cloud Architecture & DevOps Capstone. Separate backend (FastAPI) and frontend (React + nginx) containers deployed on managed Kubernetes across two cloud providers in an **active-passive warm standby** architecture:
 
-El DNS es neutral (Cloudflare, ADR-005 de `medcloud-infra`): el registro `app.<dominio>` apunta
-al balanceador de Azure y, en un failover, `dr-failover.yml` lo cambia al NLB de AWS. La
-infraestructura (clústeres, bases de datos, registros, identidades OIDC) vive en
-[`medcloud-infra`](https://github.com/immune-medcloud/medcloud-infra); este repo solo contiene la
-aplicación y su despliegue.
+|                    | Primary (Active)                                                                         | Secondary (DRP — Warm Standby)                         |
+| ------------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Cloud / Region     | Azure · `spaincentral` (Madrid)                                                          | AWS · `eu-south-2` (Aragón)                            |
+| Kubernetes         | AKS (`amd64` `Standard_B2s`)                                                             | EKS (`arm64` Graviton `t4g.small`)                     |
+| Container Registry | ACR (provisioned by `medcloud-infra`)                                                    | ECR (provisioned by `medcloud-infra`)                  |
+| Public Entry       | Standard Load Balancer (`:80` / `:443`)                                                  | Internet-Facing Network Load Balancer (`:80` / `:443`) |
+| Database           | Azure PostgreSQL Flexible Server (publisher)                                             | Amazon RDS PostgreSQL (subscriber)                     |
+| DB Credentials     | Native Kubernetes Secret `medcloud-db-secret` from `DB_PASSWORD` (ADR-004)               | Same                                                   |
+| Origin TLS         | Optional K8s TLS Secret `medcloud-origin-tls` for Cloudflare **Full (strict)** (ADR-005) | Same                                                   |
+| Workflow           | `deploy-aks.yml` (auto on `main`)                                                        | `deploy-eks.yml` (manual or chained)                   |
 
-```
+Global routing uses a cloud-neutral DNS control plane (**Cloudflare**, `ADR-005` in `medcloud-infra`): `app.<domain>` points to the Azure Load Balancer during normal operation and is switched to the AWS NLB by `dr-failover.yml` during failover. Cloud infrastructure (clusters, databases, container registries, OIDC identities) lives in [`medcloud-infra`](https://github.com/immune-medcloud/medcloud-infra); this repository contains only the application and its deployment pipelines.
+
+```text
 medcloud-app/
-├── backend/                 API FastAPI (citas, agenda, health checks) + Dockerfile (UID 10001)
-├── frontend/                SPA React + nginx-unprivileged (UID 101)
-│   └── nginx/default.conf.template   /api → backend, /healthz, /livez, X-Served-By
+├── backend/                 FastAPI API (doctors, patients, appointments, health checks) + Dockerfile (UID 10001)
+├── frontend/                React SPA + unprivileged nginx (UID 101)
+│   └── nginx/
+│       ├── default.conf.template      HTTP :8080 (/api → backend, /healthz, /livez, X-Served-By)
+│       ├── https.conf.template        Optional HTTPS :8443 (Cloudflare Origin CA, Full strict)
+│       └── 25-enable-origin-tls.sh    Enables HTTPS :8443 only when the TLS Secret is mounted
 ├── deploy/k8s/
 │   ├── base/                Namespace, Deployments, Services, HPA, PDB, NetworkPolicy
 │   └── overlays/
 │       ├── aks/             Standard LB, SERVED_BY=azure/spaincentral, SEED_DATA=true
-│       └── eks/             NLB, SERVED_BY=aws/eu-south-2, SEED_DATA=false, 1 réplica mínima
+│       └── eks/             NLB, SERVED_BY=aws/eu-south-2, SEED_DATA=false, minReplicas=1
 ├── .github/workflows/
-│   ├── ci.yml               tests + build + validación de manifiestos (PR y ramas)
-│   ├── deploy-aks.yml       CI → build → escaneo → ACR → AKS → smoke test
-│   └── deploy-eks.yml       CI → build multi-arch → escaneo → ECR → EKS → smoke test
-├── scripts/                 levantar-local.command / reiniciar-local.command (macOS)
-└── docker-compose.yml       entorno local con PostgreSQL
+│   ├── ci.yml               Unit tests + frontend build + kustomize validation (PRs & branches)
+│   ├── deploy-aks.yml       CI → build amd64 → Grype scan → ACR → AKS → smoke test
+│   └── deploy-eks.yml       CI → build multi-arch → Grype scan → ECR → EKS → smoke test
+├── scripts/                 levantar-local.command / reiniciar-local.command (macOS helpers)
+└── docker-compose.yml       Local development stack with PostgreSQL
 ```
 
-## Endpoints de salud
+## Health Endpoints
 
-| Endpoint | Quién lo usa | Qué comprueba |
-|---|---|---|
-| `/livez` (nginx) | Probes de Kubernetes, `HEALTHCHECK` de Docker, health probe de los balanceadores | nginx está vivo. No depende de la BD, para no reiniciar pods en cascada si la BD cae |
-| `/healthz` (nginx → API) | Runbook de DR, alertas de salud y pruebas sintéticas | 200 solo si la API responde **y** su PostgreSQL local responde |
-| `/health/live`, `/health/ready` (API) | Probes del Deployment de la API | Proceso vivo / conexión a la BD |
+| Endpoint                              | Consumer                                                        | What It Verifies                                                                                      |
+| ------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `/livez` (nginx)                      | Kubernetes probes, Docker `HEALTHCHECK`, cloud LB health probes | nginx is alive. Independent of DB availability so a DB outage does not trigger cascading pod restarts |
+| `/healthz` (nginx → API)              | DR runbook, health alerts, synthetic probes                     | Returns `200` only if the API **and** its local PostgreSQL instance respond                           |
+| `/health/live`, `/health/ready` (API) | Backend Deployment probes                                       | Process alive / database reachable                                                                    |
 
-Todas las respuestas llevan `X-Served-By` (`azure/spaincentral` o `aws/eu-south-2`) para saber qué nube atendió.
+Every response includes `X-Served-By` (`azure/spaincentral` or `aws/eu-south-2`) to identify the serving cloud.
 
-## Ejecutar en local
+## Run Locally
 
 ```bash
-docker compose up --build        # http://localhost:8080 · Swagger en http://localhost:8000/api/docs
+docker compose up --build        # http://localhost:8080 · Swagger at http://localhost:8000/api/docs
 ```
 
-En macOS también puedes hacer doble clic en `scripts/levantar-local.command`, que levanta todo y
-ejecuta las pruebas de humo. `scripts/reiniciar-local.command` borra antes la base de datos local.
+On macOS, `scripts/levantar-local.command` starts the stack and runs smoke checks, while `scripts/reiniciar-local.command` resets the local database volume first. Local `docker compose` runs over HTTP `:8080` without requiring TLS certificates.
 
-## Reglas de agenda
+## Clinic Schedule Rules
 
-Turnos de 30 min, de 07:00 a 17:00 (último turno 16:30), de lunes a viernes, en hora de la
-clínica (`Europe/Madrid`).
-Se configuran con `CLINIC_TIMEZONE`, `SLOT_MINUTES`, `FIRST_SLOT`, `LAST_SLOT` y `WORK_DAYS`
-(ConfigMap en `deploy/k8s/base/backend.yaml`).
+30-minute slots from `07:00` to `17:00` (last slot `16:30`), Monday–Friday, in clinic local time (`Europe/Madrid`). Configured via `CLINIC_TIMEZONE`, `SLOT_MINUTES`, `FIRST_SLOT`, `LAST_SLOT`, and `WORK_DAYS` in `deploy/k8s/base/backend.yaml`.
 
 ## CI/CD
 
-```
-PR / rama ──► ci.yml (tests, build, kustomize)
+```text
+PR / branch ──► ci.yml (tests, build, kustomize)
 
-push a main ──► deploy-aks.yml ──► CI ─► build amd64 ─► Grype ─► ACR ─► kubectl apply -k ─► rollout ─► /healthz
+push to main ──► deploy-aks.yml ──► CI ─► build amd64 ─► Grype ─► ACR ─► kubectl apply -k ─► rollout ─► /healthz
                       │
-                      └─(si EKS_AUTO_DEPLOY=true)─► deploy-eks.yml ─► build amd64+arm64 ─► Grype ─► ECR ─► EKS ─► /healthz
+                      └─(if EKS_AUTO_DEPLOY=true)─► deploy-eks.yml ──► build amd64+arm64 ─► Grype ─► ECR ─► EKS ─► /healthz
 manual ───────────────────────────────────────────► deploy-eks.yml
 ```
 
-- **Sin credenciales de nube**: Azure y AWS se autentican con OIDC (ADR-001). La contraseña de
-  la BD viene del secreto `DB_PASSWORD` de GitHub y el pipeline la vuelca en el Secret nativo
-  `medcloud-db-secret` (ADR-004: sin Key Vault ni Secrets Manager).
-- **Descubrimiento de la infraestructura**: el pipeline encuentra el ACR, el PostgreSQL y el RDS
-  por su resource group / identificador, así que no hay que copiar nombres con sufijos aleatorios.
-- **Mismo commit en las dos nubes**: la etiqueta de imagen es el SHA del commit. En ECR las
-  etiquetas son inmutables y, si el commit ya está publicado, no se reconstruye.
-- **Actions fijadas por SHA**: tras el ataque a la cadena de suministro de `trivy-action`
-  (marzo de 2026, CVE-2026-33634) todas las actions de terceros se referencian por commit y
-  el escaneo de imágenes se hace con Grype (`anchore/scan-action`). Falla si hay
-  vulnerabilidades críticas con parche disponible (`SCAN_FAIL_ON` para cambiar el umbral).
-- **Standby**: `deploy-eks.yml` comprueba primero que el clúster EKS existe y está `ACTIVE`
-  (en el escenario de costes C se crea con Terraform solo en las sesiones de trabajo).
+- **Zero static cloud credentials:** Azure and AWS authenticate via OIDC (`ADR-001`). The database password comes from the GitHub Secret `DB_PASSWORD` and is synced into the native Kubernetes Secret `medcloud-db-secret` (`ADR-004`: no Key Vault or Secrets Manager).
+- **Dynamic infrastructure discovery:** Pipelines auto-discover ACR, Azure PostgreSQL, and AWS RDS by resource group / identifier, avoiding manual copy-paste of random resource suffixes.
+- **Same commit on both clouds:** Image tags use the Git commit SHA. ECR tags are `IMMUTABLE`, and existing tags are reused without rebuilding.
+- **SHA-pinned Actions & Grype scanning:** Following the `trivy-action` supply-chain incident (March 2026, CVE-2026-33634), all third-party GitHub Actions are pinned by full commit SHA and container images are scanned with **Grype** (`anchore/scan-action`), failing on fixed critical CVEs (`SCAN_FAIL_ON`).
+- **Warm standby checks:** `deploy-eks.yml` verifies that the EKS cluster exists and is `ACTIVE` before building (under Cost Scenario C, EKS is provisioned via OpenTofu only during active sessions).
 
-### Variables y secretos
+### Variables & Secrets
 
-No hay que crear nada a mano: los scripts `bootstrap-azure.sh` y `bootstrap-aws.sh` de
-`medcloud-infra` ya cargan en este repo `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
-`AZURE_SUBSCRIPTION_ID`, `AZURE_LOCATION`, `AWS_ROLE_ARN`, `AWS_REGION` y el secreto
-`DB_PASSWORD`. El resto tiene valores por defecto alineados con el OpenTofu:
+`scripts/bootstrap-azure.sh` and `scripts/bootstrap-aws.sh` in `medcloud-infra` automatically populate `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_LOCATION`, `AWS_ROLE_ARN`, `AWS_REGION`, and the `DB_PASSWORD` secret. Optional overrides and TLS secrets:
 
-| Variable (opcional) | Por defecto |
-|---|---|
-| `AKS_RESOURCE_GROUP` / `AKS_CLUSTER_NAME` | `rg-medcloud-azure-primary` / `aks-medcloud-primary` |
-| `ACR_NAME` / `AZ_DB_HOST` | se descubren en el resource group |
-| `EKS_CLUSTER_NAME` / `RDS_INSTANCE_ID` | `eks-medcloud-secondary` / `rds-medcloud-secondary` |
-| `AWS_DB_HOST` | se descubre a partir del RDS |
-| `DB_USER` / `DB_NAME` | `pgadmin` / `medcloud` |
-| `SCAN_FAIL_ON` | `critical` |
-| `EKS_AUTO_DEPLOY` | sin definir (pon `true` para desplegar el standby tras cada despliegue en AKS) |
+| Variable / Secret (optional)               | Default / Purpose                                                                                                                                                 |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AKS_RESOURCE_GROUP` / `AKS_CLUSTER_NAME`  | `rg-medcloud-azure-primary` / `aks-medcloud-primary`                                                                                                              |
+| `ACR_NAME` / `AZ_DB_HOST`                  | Auto-discovered inside the resource group                                                                                                                         |
+| `EKS_CLUSTER_NAME` / `RDS_INSTANCE_ID`     | `eks-medcloud-secondary` / `rds-medcloud-secondary`                                                                                                               |
+| `AWS_DB_HOST`                              | Auto-discovered from the RDS instance                                                                                                                             |
+| `DB_USER` / `DB_NAME`                      | `pgadmin` / `medcloud`                                                                                                                                            |
+| `SCAN_FAIL_ON`                             | `critical`                                                                                                                                                        |
+| `EKS_AUTO_DEPLOY`                          | Unset (set to `true` to chain standby deploys after every AKS deploy)                                                                                             |
+| Secrets `CF_ORIGIN_CERT` / `CF_ORIGIN_KEY` | Optional: when set, creates K8s TLS secret `medcloud-origin-tls` and enables HTTPS `:443 -> :8443` on `medcloud-web` for Cloudflare **Full (strict)** (`ADR-005`) |
 
-### Identidades OIDC
+### OIDC Trust Scope
 
-La credencial federada de Azure y el rol IAM de AWS confían en la **rama `main`** de este repo
-(sujeto con IDs numéricos de organización y repositorio). Por eso los jobs de despliegue no usan
-`environment` y `deploy-eks.yml` debe lanzarse desde `main`. Si se quiere aprobación manual por
-despliegue, hay que añadir en los bootstrap los sujetos `environment:<nombre>` y volver a poner
-`environment` en los jobs.
+Both the Azure Entra ID federated credential and AWS IAM role trust the **`main` branch** of this repository (scoped to immutable numeric org/repo IDs). Therefore, deploy jobs do not set a GitHub `environment` and manual `deploy-eks.yml` runs must target `main`.
 
-### Requisitos en medcloud-infra
+### Prerequisites in `medcloud-infra`
 
-1. **Registros de imágenes** (ADR-006): un ACR Basic con `AcrPull` para la identidad kubelet del
-   AKS y los repositorios ECR `medcloud-api` y `medcloud-web`. Para que OpenTofu pueda dar
-   `AcrPull`, el bootstrap de Azure concede a la identidad de GitHub `Role Based Access Control
-   Administrator` restringido por condición ABAC a ese único rol.
-2. **Replicación** (`db-replication.yml`): publica las tablas de la aplicación (`doctors`,
-   `patients`, `appointments`). Orden en un entorno nuevo: aplicar la infraestructura →
-   desplegar la app en AKS y en EKS (crean el esquema) → lanzar `db-replication` con `configure`.
-   Si la base de datos tiene la tabla `appointments` provisional de versiones anteriores, la API
-   no arranca y lo indica en el log: hay que lanzar `db-replication` con `reset-legacy`.
-3. **EKS**: el add-on `metrics-server` es necesario para que funcione el HPA.
+1. **Per-cloud registries (`ADR-006`):** Azure ACR (`Basic`) with `AcrPull` for the AKS kubelet identity, and AWS ECR repositories `medcloud-api` and `medcloud-web`.
+2. **Logical replication (`db-replication.yml`):** Publishes `doctors`, `patients`, and `appointments`. Fresh environment order: apply OpenTofu stacks → deploy `medcloud-app` on AKS & EKS (creates schema) → run `db-replication.yml` with `action=configure` → `verify`.
+3. **EKS HPA note:** The `metrics-server` add-on is required if CPU-based HPA autoscaling is desired on EKS (`dr-failover.yml` scales EKS replicas directly from `1` to `2` during failover).
 
-## Equivalencias AKS ↔ EKS
+## AKS ↔ EKS Parity
 
-| Concepto | AKS | EKS |
-|---|---|---|
-| Identidad del pipeline | Credencial federada en Entra ID | Rol IAM con proveedor OIDC |
-| Acceso al clúster | Credenciales del AKS (cuentas locales) | Access entry del rol OIDC (OpenTofu) |
-| Entrada pública | `Service type=LoadBalancer` → Standard LB | `Service type=LoadBalancer` → NLB |
-| Arquitectura de nodos | amd64 (B2s) | arm64 (t4g) → imágenes multi-arch |
-| Datos iniciales | `SEED_DATA=true` | `SEED_DATA=false` (llegan por replicación) |
-| Réplicas mínimas | 2 | 1 (standby en caliente al mínimo coste) |
+| Concept           | AKS (Primary)                             | EKS (Standby)                                        |
+| ----------------- | ----------------------------------------- | ---------------------------------------------------- |
+| CI/CD Identity    | Entra ID Federated Credential             | IAM Role with OIDC Provider                          |
+| Cluster Access    | AKS local accounts / RBAC                 | EKS Access Entry for OIDC Role (OpenTofu)            |
+| Public Entry      | `Service type=LoadBalancer` → Standard LB | `Service type=LoadBalancer` → NLB                    |
+| Node Architecture | `amd64` (`Standard_B2s`)                  | `arm64` (`t4g.small`) → multi-arch images            |
+| Initial Seed Data | `SEED_DATA=true`                          | `SEED_DATA=false` (replicated from Azure)            |
+| Minimum Replicas  | `2`                                       | `1` (minimum-cost warm standby; scaled to `2` on DR) |
