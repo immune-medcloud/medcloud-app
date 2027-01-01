@@ -1,0 +1,73 @@
+# HTTPS server block enabled automatically by /docker-entrypoint.d/25-enable-origin-tls.sh
+# when the medcloud-origin-tls Kubernetes Secret is mounted at /etc/nginx/certs.
+# Enables Cloudflare "Full (strict)" end-to-end TLS (ADR-005) without cert-manager.
+
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    ssl_certificate     /etc/nginx/certs/tls.crt;
+    ssl_certificate_key /etc/nginx/certs/tls.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    server_tokens off;
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Served-By "${SERVED_BY}" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    location = /livez {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    location = /healthz {
+        access_log off;
+        proxy_pass ${API_UPSTREAM}/health/ready;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3s;
+        proxy_hide_header X-Served-By;
+    }
+
+    location /api/ {
+        proxy_pass ${API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        proxy_hide_header X-Served-By;
+    }
+
+    location /assets/ {
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Cache-Control "public, immutable" always;
+        add_header X-Served-By "${SERVED_BY}" always;
+        add_header X-Content-Type-Options nosniff always;
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    location / {
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Cache-Control "no-cache" always;
+        add_header X-Served-By "${SERVED_BY}" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+        try_files $uri $uri/ /index.html;
+    }
+}

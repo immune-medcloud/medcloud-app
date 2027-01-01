@@ -41,9 +41,12 @@ ENV API_UPSTREAM=http://medcloud-api:8000 \
 # La imagen oficial ejecuta envsubst sobre /etc/nginx/templates/*.template
 # al arrancar y deja el resultado en /etc/nginx/conf.d/
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
+# Optional HTTPS template (enabled when /etc/nginx/certs/tls.{crt,key} is mounted)
+COPY nginx/https.conf.template /etc/nginx/templates-optional/https.conf.template
+COPY --chmod=0755 nginx/25-enable-origin-tls.sh /docker-entrypoint.d/25-enable-origin-tls.sh
 COPY --from=build /src/dist /usr/share/nginx/html
 
-EXPOSE 8080
+EXPOSE 8080 8443
 
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/livez || exit 1

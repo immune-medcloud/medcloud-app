@@ -152,14 +152,29 @@ jobs:
           cluster-name: ${{ env.AKS_CLUSTER_NAME }}
           use-kubelogin: "false"
 
-      - name: Namespace y secreto de la base de datos
+      - name: Namespace and secrets (DB + Cloudflare Origin TLS)
         env:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          CF_ORIGIN_CERT: ${{ secrets.CF_ORIGIN_CERT }}
+          CF_ORIGIN_KEY: ${{ secrets.CF_ORIGIN_KEY }}
         run: |
           kubectl apply -f deploy/k8s/base/namespace.yaml
-          # Secret nativo de Kubernetes inyectado por el pipeline (ADR-004)
+          # Native Kubernetes Secret injected by CI/CD (ADR-004)
           kubectl -n "$NAMESPACE" create secret generic medcloud-db-secret \
             --from-literal=DB_PASSWORD="$DB_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
+          # Cloudflare Origin CA cert for Full (strict) end-to-end TLS (ADR-005)
+          if [ -n "$CF_ORIGIN_CERT" ] && [ -n "$CF_ORIGIN_KEY" ]; then
+            cert_file="$(mktemp)"
+            key_file="$(mktemp)"
+            trap 'rm -f "$cert_file" "$key_file"' EXIT
+            printf '%s\n' "$CF_ORIGIN_CERT" > "$cert_file"
+            printf '%s\n' "$CF_ORIGIN_KEY" > "$key_file"
+            kubectl -n "$NAMESPACE" create secret tls medcloud-origin-tls \
+              --cert="$cert_file" --key="$key_file" --dry-run=client -o yaml | kubectl apply -f -
+            echo "TLS secret 'medcloud-origin-tls' synced (Cloudflare Full strict)."
+          else
+            echo "::warning::CF_ORIGIN_CERT/CF_ORIGIN_KEY not set — falling back to HTTP :80 (Cloudflare Flexible)."
+          fi
 
       - name: Preparar overlay (imágenes y configuración)
         env:
@@ -198,6 +213,8 @@ jobs:
           kubectl -n "$NAMESPACE" logs deploy/medcloud-api --tail=50 || true
 
       - name: Smoke test por el balanceador público
+        env:
+          HAS_ORIGIN_TLS: ${{ secrets.CF_ORIGIN_CERT != '' && secrets.CF_ORIGIN_KEY != '' }}
         run: |
           for i in $(seq 1 30); do
             ip=$(kubectl -n "$NAMESPACE" get svc medcloud-web -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
@@ -211,11 +228,18 @@ jobs:
             echo "healthz=$code, reintento ($i/12)"; sleep 5
           done
           [ "$code" = 200 ] || { echo "::error::/healthz devolvió $code (¿la API llega a PostgreSQL?)"; exit 1; }
+          tls_status="disabled (HTTP :80)"
+          if [ "$HAS_ORIGIN_TLS" = "true" ]; then
+            https_code=$(curl -ks -o /dev/null -w '%{http_code}' --max-time 5 "https://$ip/healthz" || true)
+            [ "$https_code" = 200 ] || { echo "::error::HTTPS :443 /healthz returned ${https_code:-000}"; exit 1; }
+            tls_status="enabled (:443 -> :8443, Cloudflare Origin CA)"
+          fi
           served=$(curl -sI "$url/" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-served-by"{print $2}')
           info=$(curl -s "$url/api/info")
           {
             echo "### MedCloud desplegado en AKS"
-            echo "- URL: $url (destino del registro app.<dominio> en Cloudflare)"
+            echo "- URL: $url (destino del registro \`app.<dominio>\` en Cloudflare)"
+            echo "- Origin TLS: $tls_status"
             echo "- Imagen: \`$IMAGE_TAG\`"
             echo "- X-Served-By: \`$served\`"
             echo "- /api/info: \`$info\`"

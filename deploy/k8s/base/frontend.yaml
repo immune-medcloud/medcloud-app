@@ -32,6 +32,7 @@ spec:
           image: medcloud-web
           ports:
             - { name: http, containerPort: 8080 }
+            - { name: https, containerPort: 8443 }
           env:
             # nginx no usa los dominios de búsqueda de resolv.conf de forma fiable: FQDN
             - name: API_UPSTREAM
@@ -54,12 +55,17 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
-          volumeMounts:   # rutas donde nginx necesita escribir
+          volumeMounts:   # writable nginx paths + optional origin TLS cert
             - { name: conf, mountPath: /etc/nginx/conf.d }
             - { name: tmp, mountPath: /tmp }
+            - { name: origin-tls, mountPath: /etc/nginx/certs, readOnly: true }
       volumes:
         - { name: conf, emptyDir: {} }
         - { name: tmp, emptyDir: {} }
+        - name: origin-tls
+          secret:
+            secretName: medcloud-origin-tls
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -72,6 +78,7 @@ spec:
   selector: { app.kubernetes.io/name: medcloud-web }
   ports:
     - { name: http, port: 80, targetPort: http }
+    - { name: https, port: 443, targetPort: https }
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
